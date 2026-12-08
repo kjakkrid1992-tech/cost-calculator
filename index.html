@@ -62,7 +62,7 @@
           </summary>
           <div class="absolute right-0 top-full mt-2 w-72 bg-white border border-slate-200 rounded-xl shadow-lg p-4 space-y-3 z-50">
               <h3 class="text-xs font-bold text-slate-400 uppercase tracking-wider mb-2">จัดการคลังสินค้า</h3>
-              <button class="w-full inline-flex items-center justify-start px-3 py-2 bg-white border border-slate-200 rounded-lg font-medium text-sm text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors" onclick="syncInventory(false)">
+              <button class="w-full inline-flex items-center justify-start px-3 py-2 bg-white border border-slate-200 rounded-lg font-medium text-sm text-slate-700 hover:bg-slate-50 hover:border-slate-300 transition-colors" onclick="syncInventory()">
                 <i data-lucide="refresh-cw" class="w-4 h-4 mr-2 text-indigo-500"></i> ซิงก์ข้อมูล (Sync)
               </button>
               <button class="w-full inline-flex items-center justify-start px-3 py-2 bg-white border border-slate-200 rounded-lg font-medium text-sm text-red-600 hover:bg-red-50 hover:border-red-200 transition-colors" onclick="clearInventory()">
@@ -255,9 +255,13 @@
   /* ===== END: Firebase Integration ===== */
 
   /* ===== CONFIG / STATE ===== */
-  const HISTORY_LIMIT = 200, INV_KEY = 'inventoryDataV1';
+  const HISTORY_LIMIT = 200;
+  const inventoryRef = database.ref('inventory/latest');
   let INVENTORY = [];
-  const INVENTORY_SOURCE_URL = 'https://raw.githubusercontent.com/kjakkrid1992-tech/loyverse-export-public/main/data/loyverse-price-latest.csv';
+  let inventoryListener = null;
+  let inventoryAccessDenied = false;
+  let inventorySessionEnded = false;
+  let inventoryExportedAt = null;
   let historySearch = '';
   let historyPage = 1;
   const HISTORY_PAGE_SIZE = 5;
@@ -275,79 +279,142 @@
   }
 
   /* ===== INVENTORY ===== */
-  function setInvStatus(t){ document.getElementById('invStatus').innerHTML='สถานะ: '+t; }
-  (function initInventoryFromLocal(){ try{ const raw=localStorage.getItem(INV_KEY); if(raw){ const arr=JSON.parse(raw); if(Array.isArray(arr)){ INVENTORY=arr; setInvStatus(`โหลดจากเครื่องแล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ`); } } }catch{} })();
-  
-  function clearInventory(){ showConfirm('ยืนยันล้างข้อมูล Inventory ทั้งหมด?',()=>{ INVENTORY=[]; localStorage.removeItem(INV_KEY); setInvStatus('ยังไม่โหลด'); showToast('ล้างข้อมูล Inventory แล้ว'); }); }
-  function saveInventoryToLocal(){ try{ localStorage.setItem(INV_KEY, JSON.stringify(INVENTORY)); }catch{ console.warn('บันทึกไม่สำเร็จ (พื้นที่เต็ม)'); } }
-  
-  async function syncInventory(auto=false){ 
-    try { 
-      setInvStatus('กำลังซิงก์จาก GitHub...'); 
-      const resp = await fetch(INVENTORY_SOURCE_URL,{cache:'no-store'}); 
-      if(!resp.ok) throw new Error('HTTP '+resp.status); 
-      const text = await resp.text(); 
-      const rows = parseCSV(text)||[]; 
-      if(!rows.length) throw new Error('ไฟล์ว่างหรือรูปแบบไม่ถูกต้อง'); 
-      
-      const headers = rows[0].map(h=>(h||'').toString().trim()); 
-      const idx = { 
-        sku: findHeader(headers,['sku','variant sku','item code','รหัสสินค้า']), 
-        barcode: findHeader(headers,['barcode','bar code','บาร์โค้ด','บาร์โค๊ด']), 
-        name: findHeader(headers,['item name','name','title','ชื่อสินค้า','สินค้า','item']), 
-        cost: findHeader(headers,['cost','cost price','ต้นทุน']) 
-      }; 
-      if(idx.sku===-1 && idx.barcode===-1 && idx.name===-1) throw new Error('ไม่พบคอลัมน์ที่รองรับ (SKU/Barcode/Name)'); 
-      
-      const list = []; 
-      for(let i=1; i<rows.length; i++){ 
-        const r = rows[i]; 
-        if(!r||!r.length) continue; 
-        const sku = idx.sku>-1?(r[idx.sku]||'').toString().trim():''; 
-        const barcode = idx.barcode>-1?(r[idx.barcode]||'').toString().trim():''; 
-        const name = idx.name>-1?(r[idx.name]||'').toString().trim():''; 
-        const cost = idx.cost>-1?(r[idx.cost]||'').toString().trim():''; 
-        if(sku||barcode||name) list.push({barcode,sku,name,cost}); 
-      } 
-      INVENTORY = list; 
-      saveInventoryToLocal(); 
+  function setInvStatus(text) {
+    document.getElementById('invStatus').textContent = 'สถานะ: ' + text;
+  }
 
-      let commitDateText = nowStamp();
-      let isOutdated = false;
+  function inventoryStatus() {
+    const date = inventoryExportedAt.toLocaleString('th-TH', { timeZone: 'Asia/Bangkok' });
+    const stale = Date.now() - inventoryExportedAt.getTime() > 24 * 60 * 60 * 1000;
+    const label = stale ? 'ข้อมูลเกิน 24 ชม.' : 'เชื่อมต่อคลังสินค้าแล้ว';
+    return `${label} • ${INVENTORY.length.toLocaleString('th-TH')} รายการ • ส่งออก ${date}`;
+  }
+
+  function dropPrivateInventory() {
+    INVENTORY = [];
+    inventoryExportedAt = null;
+    closeAC();
+    document.querySelectorAll('#calcTable tbody tr[data-sku]').forEach(row => {
+      row.querySelector('.product').value = '';
+      row.querySelector('.oldCost').textContent = '-';
+      row.removeAttribute('data-barcode');
+      row.removeAttribute('data-sku');
+      row.removeAttribute('data-name');
+      row.removeAttribute('data-cost');
+    });
+  }
+
+  function stopInventoryListener() {
+    if (!inventoryListener) return;
+    const listener = inventoryListener;
+    inventoryListener = null;
+    inventoryRef.off('value', listener);
+  }
+
+  function clearInventory() {
+    showConfirm('ล้างข้อมูลคลังที่โหลดไว้บนหน้านี้?', () => {
+      stopInventoryListener();
+      dropPrivateInventory();
+      setInvStatus(currentUserId ? 'ล้างแล้ว กดซิงก์เพื่อโหลดอีกครั้ง' : 'เข้าสู่ระบบเพื่ออ่านคลังสินค้า');
+    });
+  }
+
+  function acceptInventory(snapshot) {
+    const record = snapshot.val();
+    if (!record) {
+      dropPrivateInventory();
+      setInvStatus('ยังไม่มีข้อมูลคลังสินค้า');
+      return false;
+    }
+    const exportedAt = new Date(typeof record.exportedAt === 'string' ? record.exportedAt : NaN);
+    if (typeof record.csv !== 'string' || !Number.isFinite(exportedAt.getTime())) {
+      throw new Error('Invalid inventory snapshot');
+    }
+    if (inventoryExportedAt && exportedAt < inventoryExportedAt) return false;
+    const rows = parseCSV(record.csv);
+    const headers = (rows[0] || []).map(header => header.trim());
+    const sku = findHeader(headers, ['sku', 'variant sku', 'item code', 'รหัสสินค้า']);
+    const barcode = findHeader(headers, ['barcode', 'bar code', 'บาร์โค้ด', 'บาร์โค๊ด']);
+    const name = findHeader(headers, ['item name', 'name', 'title', 'ชื่อสินค้า', 'สินค้า', 'item']);
+    const cost = headers.findIndex(header => /^(cost|cost price|ต้นทุน)$/i.test(header));
+    if ((sku === -1 && barcode === -1 && name === -1) || cost === -1) {
+      throw new Error('Missing inventory columns');
+    }
+    const items = rows.slice(1).map(row => ({
+      sku: (row[sku] || '').trim(),
+      barcode: (row[barcode] || '').trim(),
+      name: (row[name] || '').trim(),
+      cost: (row[cost] || '').trim()
+    })).filter(item => item.sku || item.barcode || item.name);
+    if (!items.length) throw new Error('Empty inventory snapshot');
+    INVENTORY = items;
+    inventoryExportedAt = exportedAt;
+    closeAC();
+    setInvStatus(inventoryStatus());
+    return true;
+  }
+
+  function showInventoryError() {
+    setInvStatus(inventoryExportedAt ? `อัปเดตไม่สำเร็จ • ${inventoryStatus()}` : 'โหลดคลังสินค้าไม่สำเร็จ');
+  }
+
+  function denyInventoryAccess() {
+    inventoryAccessDenied = true;
+    stopInventoryListener();
+    dropPrivateInventory();
+    setInvStatus('บัญชีนี้ไม่มีสิทธิ์อ่านคลังสินค้า');
+  }
+
+  function isCurrentInventorySession(uid, listener) {
+    return currentUserId === uid && auth.currentUser?.uid === uid && inventoryListener === listener;
+  }
+
+  function startInventoryListener() {
+    const uid = currentUserId;
+    if (!uid || auth.currentUser?.uid !== uid || inventoryListener || inventoryAccessDenied) return;
+    setInvStatus('กำลังโหลดข้อมูลคลังสินค้า...');
+    const listener = snapshot => {
+      if (!isCurrentInventorySession(uid, listener)) return;
       try {
-        const repoApiUrl = 'https://api.github.com/repos/kjakkrid1992-tech/loyverse-export-public/commits?path=data/loyverse-price-latest.csv&page=1&per_page=1';
-        const apiResp = await fetch(repoApiUrl);
-        if (apiResp.ok) {
-          const apiData = await apiResp.json();
-          if (apiData && apiData.length > 0) {
-            const commitDate = new Date(apiData[0].commit.committer.date);
-            commitDateText = commitDate.toLocaleString('th-TH');
-            
-            const diffHours = (new Date() - commitDate) / (1000 * 60 * 60);
-            if (diffHours > 24) {
-              isOutdated = true;
-            }
-          }
-        }
-      } catch (err) {
-        console.warn('ไม่สามารถตรวจสอบวันที่แก้ไขล่าสุดจาก GitHub ได้', err);
+        acceptInventory(snapshot);
+      } catch (error) {
+        showInventoryError();
       }
+    };
+    inventoryListener = listener;
+    inventoryRef.on('value', listener, () => {
+      if (isCurrentInventorySession(uid, listener)) denyInventoryAccess();
+    });
+  }
 
-      if (isOutdated) {
-        setInvStatus(`<span class="text-amber-600 font-bold"><i data-lucide="alert-triangle" class="w-4 h-4 inline mr-1 -mt-0.5"></i>ซิงก์แล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ<br><span class="text-xs font-normal">⚠️ ระวัง: ข้อมูลไม่อัปเดตเกิน 24 ชม.<br>(อัปเดตล่าสุด: ${commitDateText})</span></span>`);
-        if (!auto) showAlert(`ข้อมูลคลังสินค้าซิงก์มาสำเร็จ แต่พบว่าไฟล์ต้นทางไม่ได้ถูกอัปเดตมาเกิน 24 ชั่วโมงแล้ว (อัปเดตล่าสุด: ${commitDateText})<br><br>กรุณาตรวจสอบระบบขั้นตอนก่อนหน้าครับ`);
-      } else {
-        setInvStatus(`ซิงก์แล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ<br><span class="text-xs text-slate-500">อัปเดตล่าสุด: ${commitDateText}</span>`);
-        if (!auto) showToast('ซิงก์ข้อมูลคลังสินค้าสำเร็จและเป็นปัจจุบัน');
+  async function syncInventory() {
+    const uid = currentUserId;
+    if (!uid || auth.currentUser?.uid !== uid) {
+      setInvStatus('เข้าสู่ระบบเพื่ออ่านคลังสินค้า');
+      return;
+    }
+    if (inventoryAccessDenied) {
+      showAlert('บัญชีนี้ไม่มีสิทธิ์อ่านคลังสินค้า กรุณาเปิดหน้าใหม่เมื่อได้รับสิทธิ์');
+      return;
+    }
+    if (!inventoryListener) {
+      startInventoryListener();
+      return;
+    }
+    const listener = inventoryListener;
+    try {
+      const snapshot = await inventoryRef.get();
+      if (isCurrentInventorySession(uid, listener) && acceptInventory(snapshot)) {
+        showToast('ซิงก์ข้อมูลคลังสินค้าแล้ว');
       }
-      
-      lucide.createIcons();
-      
-    } catch(err) { 
-      console.error(err); 
-      setInvStatus('<span class="text-red-500 font-semibold">ซิงก์ไม่สำเร็จ</span>'); 
-      if(!auto) showAlert('ซิงก์ข้อมูลไม่สำเร็จ:<br>'+err.message+'<br><small>ตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือข้อมูลต้นฉบับ</small>'); 
-    } 
+    } catch (error) {
+      if (!isCurrentInventorySession(uid, listener)) return;
+      if (/permission[_ -]denied/i.test(`${error.code || ''} ${error.message || ''}`)) {
+        denyInventoryAccess();
+      } else {
+        showInventoryError();
+      }
+    }
   }
 
   function findHeader(headers,cands){ const low=headers.map(h=>h.toLowerCase()); for(const c of cands){ const i=low.findIndex(h=>h===c||h.includes(c)); if(i>-1) return i; } return -1; }
@@ -365,7 +432,18 @@
   /* ===== AutoComplete ===== */
   const AC={ portal:document.getElementById('acPortal'), input:null, items:[], active:-1 };
   function closeAC(){ AC.portal.innerHTML=''; AC.input=null; AC.items=[]; AC.active=-1; }
-  function highlight(t,q){ if(!q) return t; const re=new RegExp(escapeReg(q),'ig'); return t.replace(re,m=>`<span class="hl">${m}</span>`); }
+  function escapeHtml(value) {
+    const entities = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+    return String(value ?? '').replace(/[&<>"']/g, character => entities[character]);
+  }
+  function highlight(text, query) {
+    if (!query) return escapeHtml(text);
+    const pattern = new RegExp(`(${escapeReg(query)})`, 'gi');
+    return text.split(pattern).map((part, index) => {
+      const escaped = escapeHtml(part);
+      return index % 2 ? `<span class="hl">${escaped}</span>` : escaped;
+    }).join('');
+  }
   function applyItemToRow(it){ if(!AC.input) return; const row=AC.input.closest('tr'); AC.input.value = it.name || it.sku || it.barcode || ''; row.dataset.barcode = it.barcode||''; row.dataset.sku = it.sku||''; row.dataset.name = it.name||''; row.dataset.cost = it.cost||''; const oldCostCell=row.querySelector('.oldCost'); oldCostCell.innerText = n2(parseFloat(it.cost)); const qty=row.querySelector('.qty'); if(qty){ qty.focus(); qty.select?.(); } closeAC(); calculateAll(); }
   function openACFor(input, items, query){ AC.input=input; AC.items=items; AC.active=-1; const rect=input.getBoundingClientRect(); const box=document.createElement('div'); box.className='ac-list'; box.style.position='fixed'; box.style.left=rect.left+'px'; box.style.top=(rect.bottom+4)+'px'; box.style.width=rect.width+'px'; if(!items.length){ box.innerHTML=`<div class="ac-empty">ไม่พบสินค้า</div>`; } else{ box.innerHTML=items.map((it,i)=>{ const title=it.name || it.sku || it.barcode || ''; const sub=(it.sku?`SKU ${it.sku}`:(it.barcode?`[${it.barcode}]`:'')) + (it.cost?` • ต้นทุน: ${n2(parseFloat(it.cost))}`:''); return `<div class="ac-item" data-i="${i}"><div class="ac-title">${highlight(title,query)}</div><div class="ac-sub">${highlight(sub,query)}</div></div>`; }).join(''); } AC.portal.innerHTML=''; AC.portal.appendChild(box); box.querySelectorAll('.ac-item').forEach((el,i)=> el.addEventListener('mousedown',e=>{ e.preventDefault(); applyItemToRow(items[i]); })); }
   function setACActive(n){ const list=AC.portal.querySelectorAll('.ac-item'); if(!list.length) return; list.forEach(nd=>nd.classList.remove('active')); AC.active=(n+list.length)%list.length; list[AC.active].classList.add('active'); list[AC.active].scrollIntoView({block:'nearest'}); }
@@ -411,10 +489,10 @@
   function toggleHistory(){ const sec=document.getElementById('historySection'); const pagination = document.getElementById('historyPagination'); const btn=document.getElementById('historyBtn'); const isHidden = sec.classList.toggle('hidden'); pagination.classList.toggle('hidden', isHidden); btn.textContent = isHidden ? 'แสดงประวัติ' : 'ซ่อนประวัติ'; }
   document.getElementById('historySearch').addEventListener('input', (e) => { historySearch = e.target.value; historyPage = 1; renderHistoryTable(); });
   function changeHistoryPage(delta) { historyPage += delta; renderHistoryTable(); }
-  function renderHistoryTable(){ const el=document.getElementById('historySection'); const paginationEl = document.getElementById('historyPagination'); if(!currentUserId) { el.innerHTML='<div class="text-center text-slate-400 py-10 flex flex-col items-center"><i data-lucide="lock" class="w-10 h-10 mb-3 opacity-50"></i><p>กรุณาล็อกอินเพื่อดูประวัติ</p></div>'; lucide.createIcons(); paginationEl.innerHTML=''; return; } const filteredLogs = ALL_LOGS_CACHE.filter(log => { if (!historySearch) return true; const searchTerm = historySearch.toLowerCase(); const tsMatch = log.ts.toLowerCase().includes(searchTerm); const itemMatch = (log.rows || []).some(r => (r.name || '').toLowerCase().includes(searchTerm) || (r.sku || '').toLowerCase().includes(searchTerm) || (r.findText || '').toLowerCase().includes(searchTerm) ); return tsMatch || itemMatch; }); if(!filteredLogs.length){ el.innerHTML='<div class="text-center text-slate-400 py-10"><i data-lucide="search-x" class="w-10 h-10 mx-auto mb-3 opacity-50"></i><p>ไม่พบประวัติที่ตรงกัน</p></div>'; lucide.createIcons(); paginationEl.innerHTML = ''; return; } const totalPages = Math.ceil(filteredLogs.length / HISTORY_PAGE_SIZE); if (historyPage < 1) historyPage = 1; if (historyPage > totalPages) historyPage = totalPages; const startIndex = (historyPage - 1) * HISTORY_PAGE_SIZE; const logsToShow = filteredLogs.slice(startIndex, startIndex + HISTORY_PAGE_SIZE); let html=''; logsToShow.forEach((log)=>{ const logId = log.id; const rows = log.rows || []; const itemRows = rows.map((r,i)=>{ return `<tr class="border-t border-slate-100 hover:bg-slate-50 transition-colors"><td class="px-3 py-2 text-slate-400 text-center text-xs whitespace-nowrap">${i+1}</td><td class="px-3 py-2 break-words font-medium min-w-[200px]">${[r.name, r.sku?`SKU ${r.sku}`:null].filter(Boolean).join(' • ') || (r.findText||'-')}</td><td class="px-3 py-2 text-right whitespace-nowrap">${r.qty}</td><td class="px-3 py-2 text-right whitespace-nowrap">${r.price}</td><td class="px-3 py-2 text-right text-red-500 whitespace-nowrap">${r.itemDiscount || '-'}</td><td class="px-3 py-2 text-right text-slate-500 whitespace-nowrap">${n2(parseFloat(r.cost),2)}</td><td class="px-3 py-2 text-right font-bold text-indigo-700 bg-indigo-50/30 whitespace-nowrap">${r.result}</td></tr>`; }).join(''); const discountVal = (log.totalDiscount||''); const discountText = discountVal ? `<span class="bg-red-50 text-red-600 px-2 py-0.5 rounded text-xs ml-2 whitespace-nowrap">ส่วนลด ${discountVal} ${i18nDiscountType(log.discountType)}</span>` : ''; const summaryLine = `บิล: <span class="font-medium">${i18nBillType(log.billType)}</span> • VAT: <span class="font-medium">${i18nVatMode(log.priceVAT)}</span> • ค่าส่ง: <span class="font-medium">${log.totalShip||'0'}</span> ${discountText}`; html += `<div class="bg-white rounded-xl border border-slate-200 mb-5 overflow-hidden shadow-sm"><div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-slate-50 px-4 py-3 border-b border-slate-100"><div><div class="text-slate-800 font-bold flex items-center gap-2"><i data-lucide="clock" class="w-4 h-4 text-slate-400"></i> ${log.ts}</div><div class="text-xs text-slate-500 mt-1">${summaryLine}</div></div><div class="flex items-center gap-2 w-full sm:w-auto"><button onclick="showPrintReceiptFromLog('${logId}')" class="flex-1 sm:flex-none inline-flex items-center justify-center px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors"><i data-lucide="printer" class="w-3 h-3 mr-1.5"></i> พิมพ์</button><button onclick="deleteLog('${logId}')" class="flex-1 sm:flex-none inline-flex items-center justify-center px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 transition-colors"><i data-lucide="trash" class="w-3 h-3 mr-1.5"></i> ลบ</button></div></div><div class="overflow-x-auto"><table class="w-full text-xs md:text-sm table-auto min-w-[800px]"><thead><tr class="bg-white text-slate-500"><th class="px-3 py-2 text-center font-medium w-10 whitespace-nowrap">#</th><th class="px-3 py-2 text-left font-medium whitespace-nowrap">สินค้า</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">จำนวน</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">ราคารวม</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">ส่วนลด</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">ทุนเดิม</th><th class="px-3 py-2 text-right font-semibold text-indigo-900 bg-indigo-50/30 whitespace-nowrap">ทุนใหม่</th></tr></thead><tbody>${itemRows}</tbody></table></div></div>`; }); el.innerHTML=html; let paginationHtml = `<button onclick="changeHistoryPage(-1)" class="px-4 py-2 border rounded-lg font-medium transition-colors ${historyPage === 1 ? 'bg-slate-50 text-slate-300 border-slate-100 cursor-not-allowed' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'}" ${historyPage === 1 ? 'disabled' : ''}>ก่อนหน้า</button><span class="bg-slate-100 px-4 py-2 rounded-lg text-slate-600">หน้า ${historyPage} / ${totalPages}</span><button onclick="changeHistoryPage(1)" class="px-4 py-2 border rounded-lg font-medium transition-colors ${historyPage === totalPages ? 'bg-slate-50 text-slate-300 border-slate-100 cursor-not-allowed' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'}" ${historyPage === totalPages ? 'disabled' : ''}>ถัดไป</button>`; paginationEl.innerHTML = totalPages > 1 ? paginationHtml : ''; lucide.createIcons(); }
+  function renderHistoryTable(){ const el=document.getElementById('historySection'); const paginationEl = document.getElementById('historyPagination'); if(!currentUserId) { el.innerHTML='<div class="text-center text-slate-400 py-10 flex flex-col items-center"><i data-lucide="lock" class="w-10 h-10 mb-3 opacity-50"></i><p>กรุณาล็อกอินเพื่อดูประวัติ</p></div>'; lucide.createIcons(); paginationEl.innerHTML=''; return; } const filteredLogs = ALL_LOGS_CACHE.filter(log => { if (!historySearch) return true; const searchTerm = historySearch.toLowerCase(); const tsMatch = log.ts.toLowerCase().includes(searchTerm); const itemMatch = (log.rows || []).some(r => (r.name || '').toLowerCase().includes(searchTerm) || (r.sku || '').toLowerCase().includes(searchTerm) || (r.findText || '').toLowerCase().includes(searchTerm) ); return tsMatch || itemMatch; }); if(!filteredLogs.length){ el.innerHTML='<div class="text-center text-slate-400 py-10"><i data-lucide="search-x" class="w-10 h-10 mx-auto mb-3 opacity-50"></i><p>ไม่พบประวัติที่ตรงกัน</p></div>'; lucide.createIcons(); paginationEl.innerHTML = ''; return; } const totalPages = Math.ceil(filteredLogs.length / HISTORY_PAGE_SIZE); if (historyPage < 1) historyPage = 1; if (historyPage > totalPages) historyPage = totalPages; const startIndex = (historyPage - 1) * HISTORY_PAGE_SIZE; const logsToShow = filteredLogs.slice(startIndex, startIndex + HISTORY_PAGE_SIZE); let html=''; logsToShow.forEach((log)=>{ const logId = log.id; const rows = log.rows || []; const itemRows = rows.map((r,i)=>{ return `<tr class="border-t border-slate-100 hover:bg-slate-50 transition-colors"><td class="px-3 py-2 text-slate-400 text-center text-xs whitespace-nowrap">${i+1}</td><td class="px-3 py-2 break-words font-medium min-w-[200px]">${escapeHtml([r.name, r.sku?`SKU ${r.sku}`:null].filter(Boolean).join(' • ') || (r.findText||'-'))}</td><td class="px-3 py-2 text-right whitespace-nowrap">${r.qty}</td><td class="px-3 py-2 text-right whitespace-nowrap">${r.price}</td><td class="px-3 py-2 text-right text-red-500 whitespace-nowrap">${r.itemDiscount || '-'}</td><td class="px-3 py-2 text-right text-slate-500 whitespace-nowrap">${n2(parseFloat(r.cost),2)}</td><td class="px-3 py-2 text-right font-bold text-indigo-700 bg-indigo-50/30 whitespace-nowrap">${r.result}</td></tr>`; }).join(''); const discountVal = (log.totalDiscount||''); const discountText = discountVal ? `<span class="bg-red-50 text-red-600 px-2 py-0.5 rounded text-xs ml-2 whitespace-nowrap">ส่วนลด ${discountVal} ${i18nDiscountType(log.discountType)}</span>` : ''; const summaryLine = `บิล: <span class="font-medium">${i18nBillType(log.billType)}</span> • VAT: <span class="font-medium">${i18nVatMode(log.priceVAT)}</span> • ค่าส่ง: <span class="font-medium">${log.totalShip||'0'}</span> ${discountText}`; html += `<div class="bg-white rounded-xl border border-slate-200 mb-5 overflow-hidden shadow-sm"><div class="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-slate-50 px-4 py-3 border-b border-slate-100"><div><div class="text-slate-800 font-bold flex items-center gap-2"><i data-lucide="clock" class="w-4 h-4 text-slate-400"></i> ${log.ts}</div><div class="text-xs text-slate-500 mt-1">${summaryLine}</div></div><div class="flex items-center gap-2 w-full sm:w-auto"><button onclick="showPrintReceiptFromLog('${logId}')" class="flex-1 sm:flex-none inline-flex items-center justify-center px-3 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 hover:bg-slate-100 transition-colors"><i data-lucide="printer" class="w-3 h-3 mr-1.5"></i> พิมพ์</button><button onclick="deleteLog('${logId}')" class="flex-1 sm:flex-none inline-flex items-center justify-center px-3 py-1.5 bg-white border border-red-200 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 transition-colors"><i data-lucide="trash" class="w-3 h-3 mr-1.5"></i> ลบ</button></div></div><div class="overflow-x-auto"><table class="w-full text-xs md:text-sm table-auto min-w-[800px]"><thead><tr class="bg-white text-slate-500"><th class="px-3 py-2 text-center font-medium w-10 whitespace-nowrap">#</th><th class="px-3 py-2 text-left font-medium whitespace-nowrap">สินค้า</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">จำนวน</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">ราคารวม</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">ส่วนลด</th><th class="px-3 py-2 text-right font-medium whitespace-nowrap">ทุนเดิม</th><th class="px-3 py-2 text-right font-semibold text-indigo-900 bg-indigo-50/30 whitespace-nowrap">ทุนใหม่</th></tr></thead><tbody>${itemRows}</tbody></table></div></div>`; }); el.innerHTML=html; let paginationHtml = `<button onclick="changeHistoryPage(-1)" class="px-4 py-2 border rounded-lg font-medium transition-colors ${historyPage === 1 ? 'bg-slate-50 text-slate-300 border-slate-100 cursor-not-allowed' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'}" ${historyPage === 1 ? 'disabled' : ''}>ก่อนหน้า</button><span class="bg-slate-100 px-4 py-2 rounded-lg text-slate-600">หน้า ${historyPage} / ${totalPages}</span><button onclick="changeHistoryPage(1)" class="px-4 py-2 border rounded-lg font-medium transition-colors ${historyPage === totalPages ? 'bg-slate-50 text-slate-300 border-slate-100 cursor-not-allowed' : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'}" ${historyPage === totalPages ? 'disabled' : ''}>ถัดไป</button>`; paginationEl.innerHTML = totalPages > 1 ? paginationHtml : ''; lucide.createIcons(); }
   function deleteLog(logId){ showConfirm('ยืนยันลบประวัติรายการนี้?',()=>{ logsRef.child(logId).remove().then(() => showToast('ลบข้อมูลสำเร็จ')).catch((err) => showAlert('เกิดข้อผิดพลาด: ' + err.message)); }); }
   function showPrintReceiptFromLog(logId){ const body=`<div class="text-center"><div class="w-12 h-12 bg-indigo-100 rounded-full flex items-center justify-center mx-auto mb-4"><i data-lucide="printer" class="w-6 h-6 text-indigo-600"></i></div><div class="text-xl font-bold text-slate-800 mb-2">เลือกรูปแบบการพิมพ์</div><p class="text-sm text-slate-500 mb-6">กรุณาเลือกขนาดกระดาษที่ต้องการพิมพ์ใบสรุปต้นทุน</p></div><div class="flex gap-3"><button onclick="printReceipt('${logId}','A4')" class="flex-1 inline-flex flex-col items-center justify-center p-4 bg-white border-2 border-slate-200 rounded-xl hover:border-indigo-500 hover:bg-indigo-50 transition-all"><i data-lucide="file-text" class="w-8 h-8 mb-2 text-slate-600"></i><span class="font-semibold text-slate-800">ขนาด A4</span></button><button onclick="printReceipt('${logId}','58mm')" class="flex-1 inline-flex flex-col items-center justify-center p-4 bg-white border-2 border-slate-200 rounded-xl hover:border-indigo-500 hover:bg-indigo-50 transition-all"><i data-lucide="receipt" class="w-8 h-8 mb-2 text-slate-600"></i><span class="font-semibold text-slate-800">สลิป 58mm</span></button></div>`; document.getElementById('popupBody').innerHTML = body; lucide.createIcons(); showPopup(); }
-  function printReceipt(logId, mode) { logsRef.child(logId).once('value', (snapshot) => { const log = snapshot.val(); if (!log) { showAlert('ไม่พบข้อมูลที่จะพิมพ์'); return; } const tableHeader = `<thead><tr style="border-bottom:2px solid #cbd5e1;"><th style="padding:8px 4px;text-align:left;color:#475569;">#</th><th style="padding:8px 4px;text-align:left;color:#475569;">สินค้า</th><th style="padding:8px 4px;text-align:right;color:#475569;">จำนวน</th><th style="padding:8px 4px;text-align:right;color:#475569;">ราคารวม</th><th style="padding:8px 4px;text-align:right;color:#475569;">ส่วนลด</th><th style="padding:8px 4px;text-align:right;color:#475569;">ทุน(เดิม)</th><th style="padding:8px 4px;text-align:right;font-weight:bold;color:#1e1b4b;">ทุน(ใหม่)</th></tr></thead>`; const tableBody = log.rows.map((r,i)=>{ if (!r.qty || r.result === '-') return ''; const nameBits=[r.name, r.sku?`SKU ${r.sku}`:null, r.barcode?`[${r.barcode}]`:null].filter(Boolean).join(' • ') || (r.findText||'-'); return `<tr style="border-bottom:1px solid #f1f5f9;"><td style="padding:8px 4px;text-align:left;vertical-align:top;color:#64748b;">${i+1}</td><td style="padding:8px 4px;text-align:left;vertical-align:top;font-weight:500;">${nameBits}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;">${r.qty}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;">${r.price}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;color:#ef4444;">${r.itemDiscount || '-'}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;color:#64748b;">${n2(parseFloat(r.cost))}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;font-weight:bold;font-size:1.1em;color:#3730a3;">${r.result}</td></tr>`; }).join(''); const rowsHtml = `<table style="width:100%;border-collapse:collapse;font-size:inherit;">${tableHeader}<tbody>${tableBody}</tbody></table>`; const discountVal = (log.totalDiscount||'').toString().replace(/,/g,''); const discountText = discountVal ? `<div style="color:#ef4444;font-weight:500;">ส่วนลดท้ายบิล: ${n2(discountVal, 2)} ${i18nDiscountType(log.discountType)}</div>` : ''; let html,style; if(mode==='A4'){ style=`<style>body{font-family:'Sarabun',Arial,sans-serif;font-size:11pt;margin:40px;color:#0f172a;}h3{margin:0 0 16px;font-size:24pt;color:#1e1b4b;border-bottom:2px solid #e2e8f0;padding-bottom:10px;}.hr{border-top:1px dashed #cbd5e1;margin:20px 0} table{font-size:10pt;} .info-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:20px;background:#f8fafc;padding:15px;border-radius:8px;}</style>`; html=`<h3>ใบสรุปต้นทุนสินค้าเข้า</h3><div class="info-grid"><div><strong>เวลาบันทึก:</strong> ${log.ts}</div><div><strong>ประเภทบิล:</strong> ${i18nBillType(log.billType)} (${i18nVatMode(log.priceVAT)})</div><div><strong>ค่าขนส่งรวม:</strong> ${n2((log.totalShip||'').toString().replace(/,/g,''),2)} บาท</div>${discountText}</div>${rowsHtml}<div class="hr"></div><div style="font-size:9pt;color:#94a3b8;text-align:center;">เอกสารใช้สำหรับภายในร้านเท่านั้น • สร้างโดยระบบคำนวณต้นทุน Pro</div>`; }else{ style=`<style>body{font-family:'Sarabun',monospace;font-size:12px;margin:0;width:300px;color:#000;} .header-info div{margin-bottom:4px;} .hr{border-top:1px dashed #000;margin:10px 0} table{font-size:11px;width:100%;} th,td{padding:4px 2px;}</style>`; html=`<div class="receipt"><div style="text-align:center;font-weight:bold;font-size:16px;margin-bottom:10px;">สรุปต้นทุน</div><div class="header-info"><div>เวลา: ${log.ts}</div><div>บิล: ${i18nBillType(log.billType)} (${i18nVatMode(log.priceVAT)})</div><div>ค่าส่ง: ${n2((log.totalShip||'').toString().replace(/,/g,''),2)}</div>${discountText.replace('ท้ายบิล','')}</div><div class="hr"></div>${rowsHtml.replace(/style="[^"]*"/g, '')}</div>`; } const w=window.open('','','width=800,height=900'); w.document.write('<html><head><title>สรุปต้นทุน</title><link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;700&display=swap" rel="stylesheet">'+style+'</head><body>'+html+'</body></html>'); w.document.close(); w.focus(); setTimeout(()=>w.print(),800); closePopup(); }); }
+  function printReceipt(logId, mode) { logsRef.child(logId).once('value', (snapshot) => { const log = snapshot.val(); if (!log) { showAlert('ไม่พบข้อมูลที่จะพิมพ์'); return; } const tableHeader = `<thead><tr style="border-bottom:2px solid #cbd5e1;"><th style="padding:8px 4px;text-align:left;color:#475569;">#</th><th style="padding:8px 4px;text-align:left;color:#475569;">สินค้า</th><th style="padding:8px 4px;text-align:right;color:#475569;">จำนวน</th><th style="padding:8px 4px;text-align:right;color:#475569;">ราคารวม</th><th style="padding:8px 4px;text-align:right;color:#475569;">ส่วนลด</th><th style="padding:8px 4px;text-align:right;color:#475569;">ทุน(เดิม)</th><th style="padding:8px 4px;text-align:right;font-weight:bold;color:#1e1b4b;">ทุน(ใหม่)</th></tr></thead>`; const tableBody = log.rows.map((r,i)=>{ if (!r.qty || r.result === '-') return ''; const nameBits=[r.name, r.sku?`SKU ${r.sku}`:null, r.barcode?`[${r.barcode}]`:null].filter(Boolean).join(' • ') || (r.findText||'-'); return `<tr style="border-bottom:1px solid #f1f5f9;"><td style="padding:8px 4px;text-align:left;vertical-align:top;color:#64748b;">${i+1}</td><td style="padding:8px 4px;text-align:left;vertical-align:top;font-weight:500;">${escapeHtml(nameBits)}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;">${r.qty}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;">${r.price}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;color:#ef4444;">${r.itemDiscount || '-'}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;color:#64748b;">${n2(parseFloat(r.cost))}</td><td style="padding:8px 4px;text-align:right;vertical-align:top;font-weight:bold;font-size:1.1em;color:#3730a3;">${r.result}</td></tr>`; }).join(''); const rowsHtml = `<table style="width:100%;border-collapse:collapse;font-size:inherit;">${tableHeader}<tbody>${tableBody}</tbody></table>`; const discountVal = (log.totalDiscount||'').toString().replace(/,/g,''); const discountText = discountVal ? `<div style="color:#ef4444;font-weight:500;">ส่วนลดท้ายบิล: ${n2(discountVal, 2)} ${i18nDiscountType(log.discountType)}</div>` : ''; let html,style; if(mode==='A4'){ style=`<style>body{font-family:'Sarabun',Arial,sans-serif;font-size:11pt;margin:40px;color:#0f172a;}h3{margin:0 0 16px;font-size:24pt;color:#1e1b4b;border-bottom:2px solid #e2e8f0;padding-bottom:10px;}.hr{border-top:1px dashed #cbd5e1;margin:20px 0} table{font-size:10pt;} .info-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:20px;background:#f8fafc;padding:15px;border-radius:8px;}</style>`; html=`<h3>ใบสรุปต้นทุนสินค้าเข้า</h3><div class="info-grid"><div><strong>เวลาบันทึก:</strong> ${log.ts}</div><div><strong>ประเภทบิล:</strong> ${i18nBillType(log.billType)} (${i18nVatMode(log.priceVAT)})</div><div><strong>ค่าขนส่งรวม:</strong> ${n2((log.totalShip||'').toString().replace(/,/g,''),2)} บาท</div>${discountText}</div>${rowsHtml}<div class="hr"></div><div style="font-size:9pt;color:#94a3b8;text-align:center;">เอกสารใช้สำหรับภายในร้านเท่านั้น • สร้างโดยระบบคำนวณต้นทุน Pro</div>`; }else{ style=`<style>body{font-family:'Sarabun',monospace;font-size:12px;margin:0;width:300px;color:#000;} .header-info div{margin-bottom:4px;} .hr{border-top:1px dashed #000;margin:10px 0} table{font-size:11px;width:100%;} th,td{padding:4px 2px;}</style>`; html=`<div class="receipt"><div style="text-align:center;font-weight:bold;font-size:16px;margin-bottom:10px;">สรุปต้นทุน</div><div class="header-info"><div>เวลา: ${log.ts}</div><div>บิล: ${i18nBillType(log.billType)} (${i18nVatMode(log.priceVAT)})</div><div>ค่าส่ง: ${n2((log.totalShip||'').toString().replace(/,/g,''),2)}</div>${discountText.replace('ท้ายบิล','')}</div><div class="hr"></div>${rowsHtml.replace(/style="[^"]*"/g, '')}</div>`; } const w=window.open('','','width=800,height=900'); w.document.write('<html><head><title>สรุปต้นทุน</title><link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;700&display=swap" rel="stylesheet">'+style+'</head><body>'+html+'</body></html>'); w.document.close(); w.focus(); setTimeout(()=>w.print(),800); closePopup(); }); }
   
   /* ===== Auth and App Init ===== */
   const loginBtn = document.getElementById('login-btn');
@@ -433,16 +511,29 @@
 
   auth.onAuthStateChanged(user => {
     if (user) {
+      if (inventorySessionEnded || (currentUserId && currentUserId !== user.uid)) {
+        currentUserId = null;
+        stopInventoryListener();
+        dropPrivateInventory();
+        mainContent.classList.add('hidden');
+        window.location.reload();
+        return;
+      }
       currentUserId = user.uid;
       logsRef = database.ref(`costLogs/${currentUserId}`);
-      userInfoDiv.innerHTML = `ผู้ใช้งาน: <span class="font-bold text-indigo-700">${user.displayName || user.email}</span>`;
+      userInfoDiv.innerHTML = `ผู้ใช้งาน: <span class="font-bold text-indigo-700">${escapeHtml(user.displayName || user.email)}</span>`;
       loginBtn.classList.add('hidden');
       logoutBtn.classList.remove('hidden');
       mainContent.classList.remove('hidden');
       mainContent.classList.add('animate-fade-in');
       startDataListener();
+      startInventoryListener();
     } else {
+      inventorySessionEnded = inventorySessionEnded || Boolean(currentUserId);
       currentUserId = null;
+      stopInventoryListener();
+      dropPrivateInventory();
+      setInvStatus('เข้าสู่ระบบเพื่ออ่านคลังสินค้า');
       if (currentDataListener && logsRef) {
         logsRef.off('value', currentDataListener);
       }
@@ -476,7 +567,6 @@
     addRow();
     bindInputs();
     validateShipping();
-    syncInventory(true);
   }
 
   initApp();
