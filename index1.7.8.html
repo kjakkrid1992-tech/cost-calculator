@@ -129,8 +129,9 @@
 
     <!-- แถบจัดการ Inventory -->
     <div class="topbar">
-      <button class="btn btn-outline" onclick="syncInventory()">ซิงก์ Inventory (GitHub)</button>
-      <button class="btn btn-danger-solid" onclick="clearInventory()">ล้าง Inventory</button>
+      <button class="btn btn-outline" id="inventory-sync" disabled>ซิงก์สต๊อก</button>
+      <button class="btn btn-danger-solid" id="inventory-clear">ล้าง Inventory</button>
+      <button class="btn btn-outline" id="inventory-logout" type="button" hidden>ออกจากระบบคลัง</button>
       <div class="status"><span id="invStatus">Inventory: ยังไม่โหลด</span></div>
     </div>
 
@@ -191,11 +192,9 @@
 
   <script>
     /* ===== CONFIG / STATE ===== */
-    const HISTORY_LIMIT=200, INV_KEY='inventoryDataV1';
+    const HISTORY_LIMIT=200;
     let INVENTORY=[];
 
-    // Source for auto-sync (GitHub raw)
-    const INVENTORY_SOURCE_URL='https://raw.githubusercontent.com/kjakkrid1992-tech/loyverse-export-public/main/data/loyverse-price-latest.csv';
 
     /* ===== I18N mapping ===== */
     function i18nBillType(v){
@@ -217,52 +216,27 @@
 
     /* ===== INVENTORY ===== */
     function setInvStatus(t){ document.getElementById('invStatus').innerText='Inventory: '+t; }
-    (function initInventoryFromLocal(){
-      try{ const raw=localStorage.getItem(INV_KEY); if(raw){ const arr=JSON.parse(raw); if(Array.isArray(arr)){ INVENTORY=arr; setInvStatus(`โหลดแล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ`); } } }catch{}
-    })();
-    function clearInventory(){ INVENTORY=[]; localStorage.removeItem(INV_KEY); setInvStatus('ยังไม่โหลด'); showToast('ล้างข้อมูล Inventory แล้ว'); }
-    function saveInventoryToLocal(){ try{ localStorage.setItem(INV_KEY, JSON.stringify(INVENTORY)); setInvStatus(`โหลดแล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ`);}catch{ setInvStatus('บันทึกไม่สำเร็จ (พื้นที่เต็ม)'); } }
-
-    // CSV helper (manual import is not shown in UI but kept for completeness)
-    function loadInventoryCSV(evt){
-      const f=evt.target?.files?.[0]; if(!f) return; const r=new FileReader();
-      r.onload=(e)=>{ try{
-        const rows=parseCSV(e.target.result||''); if(!rows.length) throw new Error('ไฟล์ว่าง');
-        const headers=rows[0].map(h=>(h||'').toString().trim());
-        const idx={ sku:findHeader(headers,['sku','รหัสสินค้า']), barcode:findHeader(headers,['barcode','bar code','บาร์โค้ด','บาร์โค๊ด']), name:findHeader(headers,['item name','name','ชื่อสินค้า','สินค้า','item']) };
-        if(idx.sku===-1 && idx.barcode===-1 && idx.name===-1) throw new Error('ต้องมีคอลัมน์อย่างน้อย 1: SKU / Barcode / Name');
-        const list=[];
-        for(let i=1;i<rows.length;i++){ const r=rows[i]; if(!r||!r.length) continue;
-          const sku=idx.sku>-1?(r[idx.sku]||'').toString().trim():'';
-          const barcode=idx.barcode>-1?(r[idx.barcode]||'').toString().trim():'';
-          const name=idx.name>-1?(r[idx.name]||'').toString().trim():'';
-          if(sku||barcode||name) list.push({barcode,sku,name});
-        }
-        INVENTORY=list; saveInventoryToLocal(); showToast(`นำเข้า Inventory สำเร็จ: ${INVENTORY.length.toLocaleString('th-TH')} รายการ`);
-      }catch(err){ showAlert('ไม่สามารถอ่าน CSV: '+err.message); } finally{ evt.target.value=''; } };
-      r.readAsText(f,'utf-8');
-    }
-
-    async function syncInventory(auto=false){
-      try{
-        setInvStatus('กำลังซิงก์จาก GitHub...');
-        const resp=await fetch(INVENTORY_SOURCE_URL,{cache:'no-store'});
-        if(!resp.ok) throw new Error('HTTP '+resp.status);
-        const text=await resp.text();
+    function useInventory(text) {
         const rows=parseCSV(text)||[];
         if(!rows.length) throw new Error('ไฟล์ว่างหรือรูปแบบไม่ถูกต้อง');
         const headers=rows[0].map(h=>(h||'').toString().trim());
         const idx={ sku:findHeader(headers,['sku','variant sku','item code','รหัสสินค้า']), barcode:findHeader(headers,['barcode','bar code','บาร์โค้ด','บาร์โค๊ด']), name:findHeader(headers,['item name','name','title','ชื่อสินค้า','สินค้า','item']) };
         if(idx.sku===-1 && idx.barcode===-1 && idx.name===-1) throw new Error('ไม่พบคอลัมน์ที่รองรับ (SKU/Barcode/Name)');
         const list=[]; for(let i=1;i<rows.length;i++){ const r=rows[i]; if(!r||!r.length) continue; const sku=idx.sku>-1?(r[idx.sku]||'').toString().trim():''; const barcode=idx.barcode>-1?(r[idx.barcode]||'').toString().trim():''; const name=idx.name>-1?(r[idx.name]||'').toString().trim():''; if(sku||barcode||name) list.push({barcode,sku,name}); }
-        INVENTORY=list; saveInventoryToLocal();
-        setInvStatus(`ซิงก์แล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ • ${nowStamp()}`);
-        if(!auto) showToast('ซิงก์ Inventory สำเร็จ');
-      }catch(err){
-        console.error(err);
-        setInvStatus('ซิงก์ไม่สำเร็จ');
-        showAlert('ซิงก์ Inventory ไม่สำเร็จ:<br>'+err.message+'<br><small>แหล่งข้อมูล: GitHub (raw)</small>');
-      }
+        INVENTORY=list;
+        return INVENTORY.length;
+    }
+
+    function initPrivateInventory() {
+        try {
+            localStorage.removeItem('inventoryDataV1');
+            localStorage.removeItem('inventorySyncTimestamp');
+        } catch {}
+        import('./legacy-inventory.js').then(({ connectInventory }) => connectInventory({
+            apply: useInventory,
+            clear: () => { INVENTORY = []; closeAC(); },
+            status: setInvStatus
+        })).catch(() => setInvStatus('เชื่อมต่อระบบคลังสินค้าไม่สำเร็จ'));
     }
 
     function findHeader(headers,cands){ const low=headers.map(h=>h.toLowerCase()); for(const c of cands){ const i=low.findIndex(h=>h===c||h.includes(c)); if(i>-1) return i; } return -1; }
@@ -509,7 +483,7 @@
     function runSelfTests(){
       const results=[]; const ok=(name,cond)=>results.push([name,!!cond]);
       try{
-        ok('syncInventory exists', typeof syncInventory==='function');
+        ok('private inventory accepts CSV', typeof useInventory==='function');
         const csv='SKU,Barcode,Name\nABC,123,Hello\n"A, B",,Quoted';
         const rows=parseCSV(csv); ok('parseCSV row count', rows.length===3);
         const hdrIndex=findHeader(rows[0],['sku']); ok('findHeader for sku', hdrIndex===0);
@@ -532,7 +506,7 @@
     window.addEventListener('DOMContentLoaded',()=>{
       togglePriceVAT(); bindInputs(); validateShipping(); calculateAll(); renderHistoryTable();
       // Auto sync inventory on load (non-blocking)
-      syncInventory(true);
+      initPrivateInventory();
       // Run basic self-tests (results in console)
       runSelfTests();
     });

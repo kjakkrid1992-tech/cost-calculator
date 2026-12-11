@@ -90,12 +90,13 @@
           <summary class="text-base font-bold text-slate-700 cursor-pointer select-none">จัดการ Inventory</summary>
           <div class="mt-4 pt-4 border-t">
             <div class="space-y-3">
-              <button class="w-full inline-flex items-center justify-center px-4 py-2 bg-white border border-slate-300 rounded-md font-semibold text-sm text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition" onclick="syncInventory()">
-                <i data-lucide="refresh-cw" class="w-4 h-4 mr-2"></i> ซิงก์ข้อมูล
+              <button class="w-full inline-flex items-center justify-center px-4 py-2 bg-white border border-slate-300 rounded-md font-semibold text-sm text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition" id="inventory-sync" disabled>
+                <i data-lucide="refresh-cw" class="w-4 h-4 mr-2"></i> ซิงก์สต๊อก
               </button>
-              <button class="w-full inline-flex items-center justify-center px-4 py-2 bg-white border border-slate-300 rounded-md font-semibold text-sm text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition" onclick="clearInventory()">
+              <button class="w-full inline-flex items-center justify-center px-4 py-2 bg-white border border-slate-300 rounded-md font-semibold text-sm text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition" id="inventory-clear">
                 <i data-lucide="trash-2" class="w-4 h-4 mr-2"></i> ล้างข้อมูล
               </button>
+              <button class="w-full inline-flex items-center justify-center px-4 py-2 bg-white border border-slate-300 rounded-md font-semibold text-sm text-slate-700 hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition" id="inventory-logout" type="button" hidden>ออกจากระบบคลัง</button>
             </div>
             <div class="mt-4 text-center text-xs text-slate-500"><span id="invStatus">Inventory: ยังไม่โหลด</span></div>
           </div>
@@ -203,9 +204,8 @@
 
 <script>
   /* ===== CONFIG / STATE ===== */
-  const HISTORY_LIMIT=200, INV_KEY='inventoryDataV1';
+  const HISTORY_LIMIT=200;
   let INVENTORY=[];
-  const INVENTORY_SOURCE_URL='https://raw.githubusercontent.com/kjakkrid1992-tech/loyverse-export-public/main/data/loyverse-price-latest.csv';
 
   /* ===== I18N mapping ===== */
   function i18nBillType(v){ if(v==='cash') return 'เงินสด'; if(v==='vat') return 'VAT'; return v||''; }
@@ -219,18 +219,7 @@
 
   /* ===== INVENTORY ===== */
   function setInvStatus(t){ document.getElementById('invStatus').innerText='Inventory: '+t; }
-  (function initInventoryFromLocal(){
-    try{ const raw=localStorage.getItem(INV_KEY); if(raw){ const arr=JSON.parse(raw); if(Array.isArray(arr)){ INVENTORY=arr; setInvStatus(`โหลดแล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ`); } } }catch{}
-  })();
-  function clearInventory(){ INVENTORY=[]; localStorage.removeItem(INV_KEY); setInvStatus('ยังไม่โหลด'); showToast('ล้างข้อมูล Inventory แล้ว'); }
-  function saveInventoryToLocal(){ try{ localStorage.setItem(INV_KEY, JSON.stringify(INVENTORY)); setInvStatus(`โหลดแล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ`);}catch{ setInvStatus('บันทึกไม่สำเร็จ (พื้นที่เต็ม)'); } }
-
-  async function syncInventory(auto=false){
-    try{
-      setInvStatus('กำลังซิงก์จาก GitHub...');
-      const resp=await fetch(INVENTORY_SOURCE_URL,{cache:'no-store'});
-      if(!resp.ok) throw new Error('HTTP '+resp.status);
-      const text=await resp.text();
+  function useInventory(text) {
       const rows=parseCSV(text)||[];
       if(!rows.length) throw new Error('ไฟล์ว่างหรือรูปแบบไม่ถูกต้อง');
       const headers=rows[0].map(h=>(h||'').toString().trim());
@@ -249,14 +238,20 @@
         const cost=idx.cost>-1?(r[idx.cost]||'').toString().trim():'';
         if(sku||barcode||name) list.push({barcode,sku,name,cost});
       }
-      INVENTORY=list; saveInventoryToLocal();
-      setInvStatus(`ซิงก์แล้ว ${INVENTORY.length.toLocaleString('th-TH')} รายการ • ${nowStamp()}`);
-      if(!auto) showToast('ซิงก์ Inventory สำเร็จ');
-    }catch(err){
-      console.error(err);
-      setInvStatus('ซิงก์ไม่สำเร็จ');
-      if(!auto) showAlert('ซิงก์ Inventory ไม่สำเร็จ:<br>'+err.message+'<br><small>แหล่งข้อมูล: GitHub (raw)</small>');
-    }
+      INVENTORY=list;
+      return INVENTORY.length;
+  }
+
+  function initPrivateInventory() {
+      try {
+          localStorage.removeItem('inventoryDataV1');
+          localStorage.removeItem('inventorySyncTimestamp');
+      } catch {}
+      import('./legacy-inventory.js').then(({ connectInventory }) => connectInventory({
+          apply: useInventory,
+          clear: () => { INVENTORY = []; closeAC(); },
+          status: setInvStatus
+      })).catch(() => setInvStatus('เชื่อมต่อระบบคลังสินค้าไม่สำเร็จ'));
   }
 
   function findHeader(headers,cands){ const low=headers.map(h=>h.toLowerCase()); for(const c of cands){ const i=low.findIndex(h=>h===c||h.includes(c)); if(i>-1) return i; } return -1; }
@@ -647,7 +642,7 @@
     bindInputs();
     validateShipping();
     calculateAll();
-    syncInventory(true); // Auto-sync on page load
+    initPrivateInventory();
   }
 
   // Run app
